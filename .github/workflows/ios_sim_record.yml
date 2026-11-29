@@ -1,9 +1,11 @@
-name: Record Real iOS Simulator Traces (XCUITest)
+name: Record Real iOS Simulator Traces (XCUITest v2 - HIG Matrix)
 
 # 安全设计说明：
 # 1. 仅申请最小只读权限（contents: read），零 Secrets、零大模型 API Key 暴露；
 # 2. 仅使用 GitHub 官方 Action（actions/checkout@v4、actions/upload-artifact@v4）；
-# 3. 录制结果作为短期 Artifact（3 天自动过期）供本地 Windows 端离线分析。
+# 3. 覆盖 Apple HIG 三重真实环境矩阵：Light Mode / Dark Mode / Dynamic Type Extra-Large，
+#    并采集 Apple 官方 performAccessibilityAudit() 无障碍审计结果与精简视图层级树；
+# 4. 录制结果作为短期 Artifact（3 天自动过期）供本地 Windows 端离线分析。
 
 on:
   workflow_dispatch:
@@ -24,7 +26,7 @@ permissions:
 
 jobs:
   record-netnewswire-ios-traces:
-    name: Build NetNewsWire & Record XCUITest Traces on iOS Simulator
+    name: Build NetNewsWire & Record XCUITest v2 HIG Matrix Traces
     runs-on: macos-26
     timeout-minutes: 45
 
@@ -36,7 +38,6 @@ jobs:
         id: sim
         run: |
           set -euo pipefail
-          # 优先选择与 NetNewsWire 官方 CI 一致的 Xcode 版本（若存在），否则使用镜像默认最新 Xcode
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
             sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           fi
@@ -105,16 +106,22 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Record Light Mode traces via XCUITest + TraceRecorder.swift
+      - name: Record Apple HIG Matrix (Light / Dark / Dynamic Type XL) via XCUITest v2
         run: |
           set -euo pipefail
           OUT_DIR="/tmp/ios_sim_traces"
           rm -rf "$OUT_DIR"
           mkdir -p "$OUT_DIR"
 
-          xcrun simctl ui "${{ steps.sim.outputs.udid }}" appearance light
+          run_matrix_mode() {
+            local mode="$1"
+            local appearance="$2"
+            local content_size="$3"
+            echo "=== Running HIG Matrix Mode: $mode (appearance=$appearance, content_size=$content_size) ==="
+            xcrun simctl ui "${{ steps.sim.outputs.udid }}" appearance "$appearance"
+            xcrun simctl ui "${{ steps.sim.outputs.udid }}" content_size "$content_size" || true
 
-          cat > TraceRunner/TargetConfig.swift <<EOF
+            cat > TraceRunner/TargetConfig.swift <<EOF
           import Foundation
           enum TraceRunConfig {
               static let targetBundleID = "${{ steps.build_target.outputs.bundle_id }}"
@@ -122,51 +129,26 @@ jobs:
               static let targetAppRepo = "Ranchero-Software/NetNewsWire"
               static let deviceModel = "${{ steps.sim.outputs.device_name }} (Xcode Simulator)"
               static let iosVersion = "iOS ${{ steps.sim.outputs.ios_version }}"
-              static let appearanceMode = "light"
+              static let appearanceMode = "$mode"
               static let outputRootPath = "$OUT_DIR"
           }
           EOF
 
-          xcodegen generate --spec project.yml
-          xcodebuild \
-            -project TraceRunner.xcodeproj \
-            -scheme TraceRunnerUITests \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -resultBundlePath "$RUNNER_TEMP/light.xcresult" \
-            CODE_SIGNING_ALLOWED=NO \
-            test
-
-      - name: Record Dark Mode traces via XCUITest + TraceRecorder.swift
-        run: |
-          set -euo pipefail
-          OUT_DIR="/tmp/ios_sim_traces"
-          mkdir -p "$OUT_DIR"
-
-          xcrun simctl ui "${{ steps.sim.outputs.udid }}" appearance dark
-
-          cat > TraceRunner/TargetConfig.swift <<EOF
-          import Foundation
-          enum TraceRunConfig {
-              static let targetBundleID = "${{ steps.build_target.outputs.bundle_id }}"
-              static let targetAppName = "NetNewsWire"
-              static let targetAppRepo = "Ranchero-Software/NetNewsWire"
-              static let deviceModel = "${{ steps.sim.outputs.device_name }} (Xcode Simulator)"
-              static let iosVersion = "iOS ${{ steps.sim.outputs.ios_version }}"
-              static let appearanceMode = "dark"
-              static let outputRootPath = "$OUT_DIR"
+            xcodegen generate --spec project.yml
+            xcodebuild \
+              -project TraceRunner.xcodeproj \
+              -scheme TraceRunnerUITests \
+              -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+              -resultBundlePath "$RUNNER_TEMP/${mode}.xcresult" \
+              CODE_SIGNING_ALLOWED=NO \
+              test
           }
-          EOF
 
-          xcodegen generate --spec project.yml
-          xcodebuild \
-            -project TraceRunner.xcodeproj \
-            -scheme TraceRunnerUITests \
-            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
-            -resultBundlePath "$RUNNER_TEMP/dark.xcresult" \
-            CODE_SIGNING_ALLOWED=NO \
-            test
+          run_matrix_mode "light" "light" "large"
+          run_matrix_mode "dark" "dark" "large"
+          run_matrix_mode "dynamic_type_xl" "light" "accessibility-extra-large"
 
-      - name: Collect & verify all recorded trace directories (with UI hierarchy trees)
+      - name: Collect & verify all recorded trace directories (with UI hierarchy & Apple Audit)
         if: always()
         run: |
           set -euo pipefail
@@ -174,12 +156,10 @@ jobs:
           rm -rf "$STAGE"
           mkdir -p "$STAGE"
 
-          # 1) 优先从共享 /tmp/ios_sim_traces 收集
           if [ -d "/tmp/ios_sim_traces" ]; then
             cp -R /tmp/ios_sim_traces/* "$STAGE/" 2>/dev/null || true
           fi
 
-          # 2) 兜底扫描模拟器容器临时目录，确保零遗漏
           while IFS= read -r tf; do
             tdir="$(dirname "$tf")"
             tname="$(basename "$tdir")"
@@ -188,7 +168,7 @@ jobs:
             fi
           done < <(find "$HOME/Library/Developer/CoreSimulator/Devices/${{ steps.sim.outputs.udid }}" -name "trace.json" 2>/dev/null || true)
 
-          echo "=== Collected Traces Summary ==="
+          echo "=== Collected v2 HIG Matrix Traces Summary ==="
           python3 - "$STAGE" <<'PY'
           import json, sys
           from pathlib import Path
@@ -199,16 +179,17 @@ jobs:
               d = json.loads(tf.read_text(encoding="utf-8"))
               steps = d.get("steps", [])
               hier_cnt = sum(1 for s in steps if s.get("ui_hierarchy_snippet"))
+              audit_cnt = sum(len(s.get("accessibility_audit_issues") or []) for s in steps)
               shots = list((tf.parent / "screenshots").glob("*.png"))
-              print(f"  - {d['trace_id']} | steps={len(steps)} | hierarchy_steps={hier_cnt} | pngs={len(shots)} | device={d['device_model']} / {d['ios_version']}")
+              print(f"  - {d['trace_id']} | steps={len(steps)} | hier={hier_cnt} | apple_audit_issues={audit_cnt} | pngs={len(shots)}")
           if not traces:
               raise SystemExit("ERROR: No trace.json files were collected!")
           PY
 
-      - name: Upload recorded iOS Simulator traces artifact
+      - name: Upload recorded iOS Simulator v2 HIG traces artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ios-simulator-xcuitest-traces
+          name: ios-simulator-xcuitest-traces-v2
           path: recorded_traces/
           retention-days: 3
           if-no-files-found: error

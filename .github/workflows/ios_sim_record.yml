@@ -1,0 +1,214 @@
+name: Record Real iOS Simulator Traces (XCUITest)
+
+# 安全设计说明：
+# 1. 仅申请最小只读权限（contents: read），零 Secrets、零大模型 API Key 暴露；
+# 2. 仅使用 GitHub 官方 Action（actions/checkout@v4、actions/upload-artifact@v4）；
+# 3. 录制结果作为短期 Artifact（3 天自动过期）供本地 Windows 端离线分析。
+
+on:
+  workflow_dispatch:
+    inputs:
+      simulator_preference:
+        description: "Preferred iPhone Simulator name substring (auto-fallback if unavailable)"
+        required: false
+        default: "iPhone 17"
+  push:
+    branches: [main]
+    paths:
+      - "TraceRunner/**"
+      - "project.yml"
+      - ".github/workflows/ios_sim_record.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  record-netnewswire-ios-traces:
+    name: Build NetNewsWire & Record XCUITest Traces on iOS Simulator
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout standalone TraceRunner kit
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode & pick available iPhone Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          # 优先选择与 NetNewsWire 官方 CI 一致的 Xcode 版本（若存在），否则使用镜像默认最新 Xcode
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+
+          PREF="${{ github.event.inputs.simulator_preference || 'iPhone 17' }}"
+          python3 - "$PREF" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, subprocess, sys
+          pref = sys.argv[1]
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devs in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              ios_ver = runtime.split("iOS-")[-1].replace("-", ".")
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((ios_ver, d["name"], d["udid"]))
+          candidates.sort(key=lambda x: ([int(p) if p.isdigit() else 0 for p in x[0].split(".")], x[1]), reverse=True)
+          picked = next((c for c in candidates if pref.lower() in c[1].lower()), None) or (candidates[0] if candidates else None)
+          if not picked:
+              raise SystemExit("No available iPhone Simulator found!")
+          print(f"ios_version={picked[0]}")
+          print(f"device_name={picked[1]}")
+          print(f"udid={picked[2]}")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - name: Boot iOS Simulator
+        run: |
+          set -euo pipefail
+          xcrun simctl boot "${{ steps.sim.outputs.udid }}" || true
+          xcrun simctl bootstatus "${{ steps.sim.outputs.udid }}" -b
+
+      - name: Clone & build zero-leakage open-source target app (Ranchero-Software/NetNewsWire)
+        id: build_target
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/Ranchero-Software/NetNewsWire.git target_nnw
+
+          cd target_nnw
+          PROJECT_DIR="$PWD" ./buildscripts/updateSecrets.sh
+
+          xcodebuild \
+            -project NetNewsWire.xcodeproj \
+            -scheme NetNewsWire-iOS \
+            -xcconfig .github/ios-ci-no-signing.xcconfig \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/nnw_dd" \
+            OTHER_SWIFT_FLAGS='$(inherited) -DDEBUG -DSKIP_APP_GROUP_ACCESS' \
+            build | tail -n 80
+
+          APP_PATH=$(find "$RUNNER_TEMP/nnw_dd/Build/Products" -maxdepth 3 -name "NetNewsWire.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::NetNewsWire.app not found after build"
+            exit 1
+          fi
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+          echo "Built app: $APP_PATH (BundleID=$BUNDLE_ID)"
+          echo "app_path=$APP_PATH" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+
+          xcrun simctl install "${{ steps.sim.outputs.udid }}" "$APP_PATH"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Record Light Mode traces via XCUITest + TraceRecorder.swift
+        run: |
+          set -euo pipefail
+          OUT_DIR="/tmp/ios_sim_traces"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          xcrun simctl ui "${{ steps.sim.outputs.udid }}" appearance light
+
+          cat > TraceRunner/TargetConfig.swift <<EOF
+          import Foundation
+          enum TraceRunConfig {
+              static let targetBundleID = "${{ steps.build_target.outputs.bundle_id }}"
+              static let targetAppName = "NetNewsWire"
+              static let targetAppRepo = "Ranchero-Software/NetNewsWire"
+              static let deviceModel = "${{ steps.sim.outputs.device_name }} (Xcode Simulator)"
+              static let iosVersion = "iOS ${{ steps.sim.outputs.ios_version }}"
+              static let appearanceMode = "light"
+              static let outputRootPath = "$OUT_DIR"
+          }
+          EOF
+
+          xcodegen generate --spec project.yml
+          xcodebuild \
+            -project TraceRunner.xcodeproj \
+            -scheme TraceRunnerUITests \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath "$RUNNER_TEMP/light.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Record Dark Mode traces via XCUITest + TraceRecorder.swift
+        run: |
+          set -euo pipefail
+          OUT_DIR="/tmp/ios_sim_traces"
+          mkdir -p "$OUT_DIR"
+
+          xcrun simctl ui "${{ steps.sim.outputs.udid }}" appearance dark
+
+          cat > TraceRunner/TargetConfig.swift <<EOF
+          import Foundation
+          enum TraceRunConfig {
+              static let targetBundleID = "${{ steps.build_target.outputs.bundle_id }}"
+              static let targetAppName = "NetNewsWire"
+              static let targetAppRepo = "Ranchero-Software/NetNewsWire"
+              static let deviceModel = "${{ steps.sim.outputs.device_name }} (Xcode Simulator)"
+              static let iosVersion = "iOS ${{ steps.sim.outputs.ios_version }}"
+              static let appearanceMode = "dark"
+              static let outputRootPath = "$OUT_DIR"
+          }
+          EOF
+
+          xcodegen generate --spec project.yml
+          xcodebuild \
+            -project TraceRunner.xcodeproj \
+            -scheme TraceRunnerUITests \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath "$RUNNER_TEMP/dark.xcresult" \
+            CODE_SIGNING_ALLOWED=NO \
+            test
+
+      - name: Collect & verify all recorded trace directories (with UI hierarchy trees)
+        if: always()
+        run: |
+          set -euo pipefail
+          STAGE="$GITHUB_WORKSPACE/recorded_traces"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+
+          # 1) 优先从共享 /tmp/ios_sim_traces 收集
+          if [ -d "/tmp/ios_sim_traces" ]; then
+            cp -R /tmp/ios_sim_traces/* "$STAGE/" 2>/dev/null || true
+          fi
+
+          # 2) 兜底扫描模拟器容器临时目录，确保零遗漏
+          while IFS= read -r tf; do
+            tdir="$(dirname "$tf")"
+            tname="$(basename "$tdir")"
+            if [ ! -d "$STAGE/$tname" ]; then
+              cp -R "$tdir" "$STAGE/$tname"
+            fi
+          done < <(find "$HOME/Library/Developer/CoreSimulator/Devices/${{ steps.sim.outputs.udid }}" -name "trace.json" 2>/dev/null || true)
+
+          echo "=== Collected Traces Summary ==="
+          python3 - "$STAGE" <<'PY'
+          import json, sys
+          from pathlib import Path
+          stage = Path(sys.argv[1])
+          traces = sorted(stage.rglob("trace.json"))
+          print(f"Total trace.json collected: {len(traces)}")
+          for tf in traces:
+              d = json.loads(tf.read_text(encoding="utf-8"))
+              steps = d.get("steps", [])
+              hier_cnt = sum(1 for s in steps if s.get("ui_hierarchy_snippet"))
+              shots = list((tf.parent / "screenshots").glob("*.png"))
+              print(f"  - {d['trace_id']} | steps={len(steps)} | hierarchy_steps={hier_cnt} | pngs={len(shots)} | device={d['device_model']} / {d['ios_version']}")
+          if not traces:
+              raise SystemExit("ERROR: No trace.json files were collected!")
+          PY
+
+      - name: Upload recorded iOS Simulator traces artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-xcuitest-traces
+          path: recorded_traces/
+          retention-days: 3
+          if-no-files-found: error
